@@ -15,9 +15,15 @@
 
 ## 安装
 
-1. 到 [Releases](../../releases) 下载 `mmd_controller_v1044.zip`
-2. Blender 偏好设置 → 插件 → 安装，选中 zip
-3. 在列表里搜「MMD」，勾选启用
+下面两种下载方式拿到的 zip 都能直接装，随便挑一个：
+
+- 到 [Releases](../../releases) 下载 zip（干净，只有插件本体）
+- 或者点上面绿色的 **Code → Download ZIP**（连说明文档一起打包，一样能装）
+
+拿到 zip 之后：
+
+1. Blender 偏好设置 → 插件 → 安装，选中 zip
+2. 在列表里搜「MMD」，勾选启用
 
 装过旧版的先禁用并删除旧版，不然会出两套面板。
 
