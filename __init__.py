@@ -1,10 +1,10 @@
 bl_info = {
     "name": "MMD 控制器 ",
     "author": "蛙灾 ",
-    "version": (10, 5, 0),
+    "version": (10, 8, 3),
     "blender": (5, 0, 0),
     "location": "3D Viewport > Sidebar > MMD IK/FK",
-    "description": "控制器 + 表情面板",
+    "description": "控制器 + 表情面板 + Rigify 控制层",
     "category": "Rigging",
 }
 
@@ -1684,7 +1684,13 @@ class MMIKFK_OT_Setup(bpy.types.Operator):
 
         # 4. 设置美化外观
         eyes_oval_shape = create_custom_shape("MMD_Eyes_Oval", 'EYES_OVAL')
-        main_scale = max(eye_gap * 0.8, 0.08) 
+        eye_ring_shape = create_custom_shape("MMD_Eye_Ring", 'EYE_RING')
+        main_scale = max(eye_gap * 0.8, 0.08)
+        # 分眼小圆环的缩放要倒推：画出来的半径 = 网格半径 × 缩放 × 骨长。
+        # EYE_RING 网格半径是 1.0，骨长 bone_len 只有几厘米，
+        # 直接填 0.02 会缩成一毫米（v10.5.0 首版的错）。
+        # 目标是画成眼距的 22%，所以 缩放 = 目标半径 / (1.0 × 骨长)。
+        single_scale = max(eye_gap * 0.22, 0.008) / max(bone_len, 1e-6)
         
         main_pb = get_pose_bone(armature_obj, main_name)
         if main_pb:
@@ -1710,7 +1716,18 @@ class MMIKFK_OT_Setup(bpy.types.Operator):
             con.track_axis = 'TRACK_Y'  
             con.influence = 1.0
 
-            set_bone_layer_hidden(armature_obj, tgt_name)
+            # v10.5.0：分眼目标从隐藏改成可见控制器（岁岁 2026-08-16 要求）。
+            # 它们本来就挂在 CTRL_両目 下面，所以拖大椭圆框两眼一起动，
+            # 拖单个小圆环就只调那一只眼 —— 层级是现成的，不用新建骨。
+            tgt_pb = get_pose_bone(armature_obj, tgt_name)
+            if tgt_pb:
+                tgt_pb.custom_shape = eye_ring_shape
+                tgt_pb.custom_shape_scale_xyz = (single_scale,) * 3
+                tgt_pb.color.palette = 'THEME04'
+                # 只放开平移：眼睛只看这个目标的位置，转它缩它都没意义
+                tgt_pb.lock_rotation = (True, True, True)
+                tgt_pb.lock_scale = (True, True, True)
+            set_bone_layer_control(armature_obj, tgt_name, group="body")
 
         for n in ("両目",):
             if armature.bones.get(n): set_bone_layer_hidden(armature_obj, n)
@@ -3198,10 +3215,17 @@ class MMIKFK_Preferences(bpy.types.AddonPreferences):
         row = col.grid_flow(columns=3, align=True)
         for key, label, _d in MMIKFK_SECTIONS:
             row.prop(self, key, text=label)
+        self.layout.prop(self, "control_mode")
+        self.layout.prop(self, "rigify_script_dir")
 
 
 for _key, _label, _default in MMIKFK_SECTIONS:
     MMIKFK_Preferences.__annotations__[_key] = bpy.props.BoolProperty(name=_label, default=_default)
+MMIKFK_Preferences.__annotations__["control_mode"] = bpy.props.EnumProperty(
+    name="控制层", items=[("RIGIFY", "Rigify", "主面板的生成/切换/VPD/VMD 都走 Rigify 控制层"),
+                         ("LEGACY", "旧版控制器", "回到原来那套 FOLLOW 控制器")], default="RIGIFY")
+MMIKFK_Preferences.__annotations__["rigify_script_dir"] = bpy.props.StringProperty(
+    name="MMD转Rigify脚本文件夹", subtype='DIR_PATH', description="Rigify 控制层用的脚本（05B_MMD骨跟随.py 等）所在的文件夹。留空 = 用插件自带的 rigify_scripts")
 
 
 # ============================================================
@@ -3219,6 +3243,8 @@ class MMIKFK_PT_MainPanel(bpy.types.Panel):
         return context.active_object and context.active_object.type == 'ARMATURE'
 
     def draw(self, context):
+        if _rg_use(context):
+            return _rg_draw_main(self, context)
         layout = self.layout
         props = context.active_object.mmikfk_props
 
@@ -4133,7 +4159,1103 @@ facepanel_classes = (
     MMIKFK_PT_FacePanel,
 )
 
-classes = ikfk_classes + facepanel_classes
+# ============================================================
+# Rigify 控制层（v10.8）
+# MMD 骨架和网格原样留着（mmd_tools 的 VMD/VPD、表情、物理照旧），
+# 用 Rigify 生成一套控制骨架，MMD 骨通过约束「Rigify跟随」跟着走；
+# 做完动作「写回 MMD 骨」再用 mmd_tools 导出。
+# 具体每一步由「MMD转Rigify脚本」文件夹里的脚本完成，这里只是按钮。
+# ============================================================
+import io as _rg_io
+import re as _rg_re
+import sys as _rg_sys
+import ast as _rg_ast
+import time as _rg_time
+import contextlib as _rg_contextlib
+import subprocess as _rg_subprocess
+import traceback as _rg_traceback
+
+RIGIFY_STEP_FILES = {
+    "1": ("摸底", "01_摸底.py"),
+    "2": ("搭图纸", "02_搭图纸.py"),
+    "3": ("放进工程", "03_放进工程.py"),
+    "4": ("生成", "04_生成.py"),
+    "5B": ("接上 MMD 骨", "05B_MMD骨跟随.py"),
+    "导出": ("写回 MMD 骨", "11_导出到MMD骨.py"),
+    "VMD": ("VMD 烘焙到 Rigify", "10_VMD转Rigify.py"),
+}
+
+
+def _rg_prefs(context):
+    addon = context.preferences.addons.get(__name__)
+    return addon.preferences if addon else None
+
+
+def _rg_script_dir(context):
+    """偏好里填了就用填的; 没填就用插件自带的 rigify_scripts 文件夹(从 GitHub 装的 zip 里带着)"""
+    p = _rg_prefs(context)
+    own = bpy.path.abspath(p.rigify_script_dir) if p and p.rigify_script_dir else ""
+    for d in (own, os.path.join(os.path.dirname(os.path.abspath(__file__)), "rigify_scripts")):
+        if d and os.path.isfile(os.path.join(d, "05B_MMD骨跟随.py")):
+            return d
+    return ""
+
+
+def _rg_follow_info(arm):
+    if arm is None or "Rigify跟随" not in arm.keys():
+        return None
+    try:
+        return json.loads(arm["Rigify跟随"])
+    except Exception:
+        return None
+
+
+def _rg_has_old_controller(arm):
+    """原来那套控制器（FOLLOW_CTRL/FOLLOW_FK/FOLLOW_IK）还在骨架上时，两套约束会互相打架"""
+    for pb in arm.pose.bones:
+        for c in pb.constraints:
+            if c.name in ("FOLLOW_CTRL", "FOLLOW_FK", "FOLLOW_IK"):
+                return True
+    return False
+
+
+def _rg_parse_chains(text):
+    if text is None:
+        return []
+    s = text.as_string()
+    m = _rg_re.search(r"^\s*链条\s*=\s*\[", s, _rg_re.M)     # 只认行首的「链条 = [」, 草稿注释里也有这几个字
+    if m:
+        s = s[m.end() - 1:]
+        s = s[: s.rfind("]") + 1]
+    else:
+        s = "[\n" + s + "\n]"
+    try:
+        v = _rg_ast.literal_eval(s)
+    except Exception as e:
+        raise AssertionError("链条表「%s」格式不对，没法读：%s" % (text.name, e))
+    return [list(x) for x in v]
+
+
+class _RgTee(_rg_io.StringIO):
+    def __init__(self, real):
+        super().__init__()
+        self.real = real
+
+    def write(self, s):
+        try:
+            self.real.write(s)
+        except Exception:
+            pass
+        return super().write(s)
+
+
+def _rg_run(context, step, extra=None):
+    """照 00_运行.py 的做法跑一步，返回 (成功与否, 日志行)"""
+    st = context.scene.mmikfk_rigify
+    sdir = _rg_script_dir(context)
+    buf = _RgTee(_rg_sys.stdout)
+    ok = False
+    t0 = _rg_time.time()
+    work = bpy.path.abspath(st.work_dir) if st.work_dir else ""
+    with _rg_contextlib.redirect_stdout(buf):
+        try:
+            assert sdir, "先在下面填「脚本文件夹」（里面要有 05B_MMD骨跟随.py）"
+            assert work, "先填「工作文件夹」"
+            assert st.mmd_arm and st.mmd_arm.type == 'ARMATURE', "先选 MMD 骨架"
+            assert st.char_name.strip(), "先填「角色名」"
+            assert context.mode in ("OBJECT", "POSE"), "先退出编辑模式/权重模式再按"
+            os.makedirs(work, exist_ok=True)
+            name = st.char_name.strip()
+            cfg = dict(工作文件夹=work, 脚本夹=sdir, 模板=os.path.join(sdir, "模板metarig.blend"),
+                       MMD骨架=st.mmd_arm.name, 角色名=name, metarig=name + "_metarig", rig=name + "_rig",
+                       角色集合=st.char_coll or name, 鞋子网格=st.shoe_mesh.name if st.shoe_mesh else "", 膝盖轴=st.knee_axis,
+                       链条=_rg_parse_chains(st.chain_text),
+                       VMD文件="", VMD帧范围=None,
+                       导出帧范围=(st.export_start, st.export_end) if st.export_use_range else None,
+                       导出足IK=st.export_leg_ik, 工程=bpy.data.filepath)
+            if extra:
+                cfg.update(extra)
+            cfg_path = os.path.join(work, "配置.json")
+            json.dump(cfg, open(cfg_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+            def backup(tag):
+                if cfg.get("_不备份"):
+                    return None
+                fp = bpy.data.filepath
+                d, n = (os.path.dirname(fp), os.path.splitext(os.path.basename(fp))[0]) if fp else (work, "未保存的工程")
+                p = os.path.join(d, "%s_%s前备份.blend" % (n, tag))
+                k = 2
+                while os.path.exists(p):
+                    p = os.path.join(d, "%s_%s前备份_%d.blend" % (n, tag, k))
+                    k += 1
+                bpy.ops.wm.save_as_mainfile(filepath=p, copy=True)
+                print("已另存备份:", p)
+                return p
+
+            label, fname = RIGIFY_STEP_FILES[step]
+            print("==== %s ====" % label)
+            path = os.path.join(sdir, fname)
+            if step == "2":
+                # 搭图纸在另一个后台 Blender 里跑（不碰开着的工程），这期间界面会卡住
+                env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+                cmd = [bpy.app.binary_path, "-b", cfg["模板"], "--python-exit-code", "1", "--python", path, "--", cfg_path]
+                lp = os.path.join(work, "_后台输出.txt")
+                if os.path.exists(lp):
+                    os.remove(lp)
+                r = _rg_subprocess.run(cmd, capture_output=True, env=env)
+                out = open(lp, encoding="utf-8").read() if os.path.exists(lp) else ""
+                for l in out.splitlines():
+                    if l.strip() and l != "▶完成":
+                        print(l)
+                if "▶完成" not in out:
+                    err = [l for l in r.stderr.decode("utf-8", "replace").splitlines() if l.strip()]
+                    last = next((l for l in reversed(err) if _rg_re.match(r"^\w+(Error|Exception):", l)), "")
+                    if not last.startswith("AssertionError"):
+                        for l in err[-12:]:
+                            print(l)
+                    raise AssertionError(_rg_re.sub(r"^AssertionError:\s*", "", last) or "后台那一步没有跑完，看上面的报错")
+            else:
+                g = {"__name__": "__main__", "__file__": path, "CFG": cfg, "备份": backup}
+                exec(compile(open(path, encoding="utf-8").read(), path, "exec"), g)
+            ok = True
+        except AssertionError as e:
+            print("✗ 停下了:", e)
+        except Exception:
+            print(_rg_traceback.format_exc()[-1500:])
+            print("✗ 出错了，上面是报错信息")
+        print("用时 %.0f 秒" % (_rg_time.time() - t0))
+    log = buf.getvalue()
+    if work:
+        try:
+            with open(os.path.join(work, "日志.txt"), "a", encoding="utf-8") as f:
+                f.write("\n" + _rg_time.strftime("%Y-%m-%d %H:%M:%S") + "\n" + log)
+        except Exception:
+            pass
+    return ok, [l for l in log.splitlines() if l.strip()]
+
+
+def _rg_popup(context, title, lines, icon):
+    lines = lines[-28:]
+
+    def draw(self, _context):
+        col = self.layout.column(align=True)
+        for l in lines:
+            col.label(text=l[:200])
+    if bpy.app.background or not context.window_manager.windows:
+        return      # 后台跑没有窗口, 弹窗会让 Blender 崩
+    context.window_manager.popup_menu(draw, title=title, icon=icon)
+
+
+def _rg_finish(op, context, step, ok, lines):
+    label = RIGIFY_STEP_FILES[step][0]
+    _rg_popup(context, ("%s 完成" if ok else "%s 没完成") % label, lines, 'INFO' if ok else 'ERROR')
+    tail = lines[-2] if len(lines) >= 2 else (lines[-1] if lines else "")
+    op.report({'INFO'} if ok else {'WARNING'}, ("%s 完成" % label) if ok else ("%s 没完成：%s" % (label, tail)))
+    return {'FINISHED'} if ok else {'CANCELLED'}
+
+
+class MMIKFK_RigifySettings(bpy.types.PropertyGroup):
+    work_dir: StringProperty(name="工作文件夹", subtype='DIR_PATH', description="放中间文件（图纸、对照表、日志）的文件夹，没有会自动建")
+    mmd_arm: PointerProperty(name="MMD 骨架", type=bpy.types.Object, poll=lambda self, o: o.type == 'ARMATURE')
+    char_name: StringProperty(name="角色名", description="新建的叫 <角色名>_metarig、<角色名>_rig")
+    char_coll: StringProperty(name="角色集合", default="")
+    shoe_mesh: PointerProperty(name="鞋子网格", type=bpy.types.Object, poll=lambda self, o: o.type == 'MESH',
+                               description="有单独的鞋子网格就选它（用来找脚后跟）；整个角色只有一个网格就留空")
+    chain_text: PointerProperty(name="链条表", type=bpy.types.Text,
+                                description="头发/饰品/裙摆链条表。第一次「搭图纸」会自动生成草稿放这里，改好名字和类型再按一次搭图纸")
+    knee_axis: EnumProperty(name="膝盖轴", items=[
+        ("Rigify", "朝正前", "下蹲时膝盖朝正前方弯（默认）"),
+        ("MMD", "跟原模型", "膝盖按原模型在 MMD 里的轴弯，多数模型会往里收一点；导出 VMD 选「足IK 开」时膝盖才完全一致"),
+    ], default="Rigify")
+    export_use_range: BoolProperty(name="指定帧范围", default=False)
+    export_start: bpy.props.IntProperty(name="起", default=1)
+    export_end: bpy.props.IntProperty(name="止", default=250)
+    export_leg_ik: EnumProperty(name="足IK", items=[
+        ("关", "关", "VMD 里写入足IK关：MMD 里腿完全按导出的旋转播，和 Blender 里一模一样"),
+        ("开", "开", "足IK 保持开：能在 MMD 里拖脚改动作，膝盖可能有一两毫米差别"),
+    ], default="关")
+    vmd_use_range: BoolProperty(name="指定帧范围", default=False)
+    vmd_start: bpy.props.IntProperty(name="起", default=1)
+    vmd_end: bpy.props.IntProperty(name="止", default=250)
+
+
+class MMIKFK_OT_RigifyPickArm(Operator):
+    bl_idname = "mmikfk.rigify_pick_arm"
+    bl_label = "用选中的"
+    bl_description = "把当前选中的 MMD 模型（骨架/网格/根）填进来，角色名没填就用模型名"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        o = context.active_object
+        st = context.scene.mmikfk_rigify
+        arm = None
+        if o:
+            if o.type == 'ARMATURE':
+                arm = o
+            else:
+                root = o
+                while root and getattr(root, "mmd_type", "") != 'ROOT':
+                    root = root.parent
+                if root:
+                    arm = next((c for c in root.children_recursive if c.type == 'ARMATURE'), None)
+                if arm is None and o.type == 'MESH':
+                    arm = next((m.object for m in o.modifiers if m.type == 'ARMATURE' and m.object), None)
+        if arm is None:
+            self.report({'WARNING'}, "选中的东西里没找到 MMD 骨架")
+            return {'CANCELLED'}
+        st.mmd_arm = arm
+        if not st.char_name.strip():
+            root = arm.parent if arm.parent and getattr(arm.parent, "mmd_type", "") == 'ROOT' else None
+            st.char_name = (root.name if root else arm.name).replace("_arm", "")
+        if not st.char_coll.strip():
+            st.char_coll = st.char_name
+        return {'FINISHED'}
+
+
+class MMIKFK_OT_RigifyStep(Operator):
+    bl_idname = "mmikfk.rigify_step"
+    bl_label = "Rigify 步骤"
+    bl_options = {'REGISTER'}
+
+    step: StringProperty()
+
+    @classmethod
+    def description(cls, context, props):
+        return {
+            "1": "读 MMD 骨架和网格，记下骨头位置、权重、脚后跟（只读，不改工程）",
+            "2": "按 MMD 骨头摆一份 Rigify 图纸（在后台另开一个 Blender 做，界面会卡一会儿）。第一次会生成链条表草稿",
+            "3": "把图纸放进工程，挂上装配脚本",
+            "4": "Rigify 生成控制骨架",
+            "5B": "让 MMD 骨跟着 Rigify 走：网格还在 MMD 骨架上，VMD/VPD/表情/物理照旧。会关掉原生足IK、做一次层级核对",
+            "导出": "把 Rigify 摆的动作逐帧写回 MMD 骨的数值（mmd_tools 导出读的是这个），画面不变",
+        }.get(props.step, "")
+
+    def execute(self, context):
+        st = context.scene.mmikfk_rigify
+        if self.step == "5B" and st.mmd_arm and _rg_has_old_controller(st.mmd_arm):
+            self.report({'ERROR'}, "这个骨架上还装着原来那套控制器，先在上面「移除骨骼系统」再接 Rigify")
+            return {'CANCELLED'}
+        ok, lines = _rg_run(context, self.step)
+        if self.step == "2" and st.chain_text is None and st.work_dir:
+            dp = os.path.join(bpy.path.abspath(st.work_dir), "链条草稿.txt")
+            if os.path.exists(dp):
+                t = bpy.data.texts.new((st.char_name.strip() or "角色") + "_链条表")
+                t.from_string(open(dp, encoding="utf-8").read())
+                st.chain_text = t
+                lines.append("链条表草稿已放进文本「%s」：在文本编辑器里改名字/类型，再按一次「2 搭图纸」" % t.name)
+        return _rg_finish(self, context, self.step, ok, lines)
+
+
+class MMIKFK_OT_RigifyExportVMD(Operator):
+    bl_idname = "mmikfk.rigify_export_vmd"
+    bl_label = "导出 VMD"
+    bl_description = "写回 MMD 骨，再用 mmd_tools 导出 VMD（骨骼+表情）"
+    bl_options = {'REGISTER'}
+
+    filepath: StringProperty(subtype='FILE_PATH')
+    filter_glob: StringProperty(default="*.vmd", options={'HIDDEN'})
+
+    def invoke(self, context, event):
+        _rg_bind(context)
+        st = context.scene.mmikfk_rigify
+        self.filepath = (st.char_name.strip() or "动作") + ".vmd"
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        if _rg_use(context) and _rg_need_rig(self, context)[1] is None:
+            return {'CANCELLED'}
+        st = context.scene.mmikfk_rigify
+        if not hasattr(bpy.ops, "mmd_tools") or not hasattr(bpy.ops.mmd_tools, "export_vmd"):
+            self.report({'ERROR'}, "没装 mmd_tools")
+            return {'CANCELLED'}
+        ok, lines = _rg_run(context, "导出")
+        if not ok:
+            return _rg_finish(self, context, "导出", ok, lines)
+        arm = st.mmd_arm
+        root = arm.parent if arm.parent and getattr(arm.parent, "mmd_type", "") == 'ROOT' else None
+        fp = bpy.path.ensure_ext(self.filepath, ".vmd")
+
+        def do():
+            kw = _filtered_op_kwargs(bpy.ops.mmd_tools.export_vmd, dict(filepath=fp, use_frame_range=st.export_use_range))
+            return bpy.ops.mmd_tools.export_vmd(**kw)
+        prev_sel = list(context.selected_objects)
+        prev_act = context.view_layer.objects.active
+        shown = _rg_shown(arm, root).__enter__()
+        try:
+            for o in context.view_layer.objects:
+                o.select_set(False)
+            tgt = root or arm
+            tgt.select_set(True)
+            context.view_layer.objects.active = tgt
+            if st.export_use_range:
+                keep = (context.scene.frame_start, context.scene.frame_end)
+                context.scene.frame_start, context.scene.frame_end = st.export_start, st.export_end
+                try:
+                    do()
+                finally:
+                    context.scene.frame_start, context.scene.frame_end = keep
+            else:
+                do()
+        finally:
+            for o in context.view_layer.objects:
+                o.select_set(o in prev_sel)
+            context.view_layer.objects.active = prev_act
+            shown.__exit__()
+        lines.append("已导出 VMD: " + fp)
+        return _rg_finish(self, context, "导出", True, lines)
+
+
+class MMIKFK_OT_RigifyImportVMD(Operator):
+    bl_idname = "mmikfk.rigify_import_vmd"
+    bl_label = "导入 VMD"
+    bl_description = "用 mmd_tools 读 VMD（表情进形态键），身体动作逐帧烘焙到 Rigify 控制器上（手脚烘成 FK）"
+    bl_options = {'REGISTER'}
+
+    filepath: StringProperty(subtype='FILE_PATH')
+    filter_glob: StringProperty(default="*.vmd", options={'HIDDEN'})
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        if _rg_use(context) and _rg_need_rig(self, context)[1] is None:
+            return {'CANCELLED'}
+        st = context.scene.mmikfk_rigify
+        if not os.path.isfile(self.filepath):
+            self.report({'ERROR'}, "找不到文件")
+            return {'CANCELLED'}
+        rng = (st.vmd_start, st.vmd_end) if st.vmd_use_range else None
+        ok, lines = _rg_run(context, "VMD", extra=dict(VMD文件=self.filepath, VMD帧范围=rng))
+        return _rg_finish(self, context, "VMD", ok, lines)
+
+
+class MMIKFK_PT_RigifyPanel(bpy.types.Panel):
+    bl_label = "Rigify 分步（高级）"
+    bl_idname = "MMIKFK_PT_rigify"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "MMD IK/FK"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        st = context.scene.mmikfk_rigify
+        prefs = _rg_prefs(context)
+        if not _rg_script_dir(context):
+            box = layout.box()
+            box.label(text="先指定「MMD转Rigify脚本」文件夹", icon='ERROR')
+            if prefs:
+                box.prop(prefs, "rigify_script_dir", text="")
+            return
+        col = layout.column(align=True)
+        row = col.row(align=True)
+        row.prop(st, "mmd_arm", text="骨架")
+        row.operator("mmikfk.rigify_pick_arm", text="", icon='EYEDROPPER')
+        col.prop(st, "char_name")
+        col.prop(st, "work_dir", text="工作文件夹")
+        col.prop(st, "shoe_mesh", text="鞋子")
+        col.prop(st, "chain_text", text="链条表")
+
+        rig = bpy.data.objects.get(st.char_name.strip() + "_rig") if st.char_name.strip() else None
+        info = _rg_follow_info(st.mmd_arm)
+
+        box = layout.box()
+        box.label(text="搭控制骨架", icon='ARMATURE_DATA')
+        box.row().prop(st, "knee_axis", expand=True)
+        g = box.grid_flow(columns=2, align=True)
+        g.operator("mmikfk.rigify_step", text="1 摸底").step = "1"
+        g.operator("mmikfk.rigify_step", text="2 搭图纸").step = "2"
+        g.operator("mmikfk.rigify_step", text="3 放进工程").step = "3"
+        g.operator("mmikfk.rigify_step", text="4 生成").step = "4"
+        r = box.row()
+        r.enabled = rig is not None
+        r.operator("mmikfk.rigify_step", text="5 接上 MMD 骨" if not info else "5 重新接上 MMD 骨", icon='LINKED').step = "5B"
+        if info:
+            box.label(text="已接上：%s 根 MMD 骨跟着 %s" % (len(info.get("对照", {})), info.get("rig", "")), icon='CHECKMARK')
+        elif rig is None:
+            box.label(text="按 1→4 生成 rig 后才能接", icon='INFO')
+
+        box = layout.box()
+        box.label(text="动作进出", icon='ANIM')
+        box.enabled = info is not None
+        col = box.column(align=True)
+        row = col.row(align=True)
+        row.prop(st, "export_leg_ik", expand=True)
+        row = col.row(align=True)
+        row.prop(st, "export_use_range", text="导出帧范围")
+        sub = row.row(align=True)
+        sub.enabled = st.export_use_range
+        sub.prop(st, "export_start", text="")
+        sub.prop(st, "export_end", text="")
+        row = col.row(align=True)
+        row.operator("mmikfk.rigify_export_vmd", icon='EXPORT')
+        row.operator("mmikfk.rigify_step", text="只写回 MMD 骨").step = "导出"
+        col.separator()
+        row = col.row(align=True)
+        row.prop(st, "vmd_use_range", text="导入帧范围")
+        sub = row.row(align=True)
+        sub.enabled = st.vmd_use_range
+        sub.prop(st, "vmd_start", text="")
+        sub.prop(st, "vmd_end", text="")
+        col.operator("mmikfk.rigify_import_vmd", icon='IMPORT')
+        if info:
+            box.label(text="物理：用 mmd_tools 的「物理 → 构建/清除」，构建后头发裙摆听刚体的", icon='PHYSICS')
+
+
+rigify_classes = (
+    MMIKFK_RigifySettings,
+    MMIKFK_OT_RigifyPickArm,
+    MMIKFK_OT_RigifyStep,
+    MMIKFK_OT_RigifyExportVMD,
+    MMIKFK_OT_RigifyImportVMD,
+    MMIKFK_PT_RigifyPanel,
+)
+
+
+# ============================================================
+# 主面板接 Rigify：「生成/移除骨骼系统」、VPD/VMD、归零、控制器显示、四肢 IK/FK
+# 都改成操作 Rigify 控制层（偏好里「控制层」选「旧版控制器」就回到原来那套）
+# ============================================================
+RG_VIS_GROUPS = {
+    "body": ("身体", ("Torso", "Torso (Tweak)", "Root")),
+    "fingers": ("手指", ("Fingers", "Fingers (Detail)")),
+    "arm_fk": ("手 FK", ("Arm.L (FK)", "Arm.R (FK)")),
+    "arm_ik": ("手 IK", ("Arm.L (IK)", "Arm.R (IK)")),
+    "leg_fk": ("脚 FK", ("Leg.L (FK)", "Leg.R (FK)")),
+    "leg_ik": ("脚 IK", ("Leg.L (IK)", "Leg.R (IK)")),
+    "outfit": ("头发/裙摆/饰品", ("服饰",)),
+}
+RG_LIMBS = {
+    "arm_L": ("左腕", "upper_arm_parent.L", "hand.L",
+              ("hand_ik.L", "upper_arm_ik.L", "upper_arm_ik_target.L"),
+              ("upper_arm_fk.L", "forearm_fk.L", "hand_fk.L")),
+    "arm_R": ("右腕", "upper_arm_parent.R", "hand.R",
+              ("hand_ik.R", "upper_arm_ik.R", "upper_arm_ik_target.R"),
+              ("upper_arm_fk.R", "forearm_fk.R", "hand_fk.R")),
+    "leg_L": ("左足", "thigh_parent.L", "foot.L",
+              ("foot_ik.L", "thigh_ik.L", "thigh_ik_target.L", "foot_heel_ik.L", "foot_spin_ik.L", "toe_ik.L"),
+              ("thigh_fk.L", "shin_fk.L", "foot_fk.L", "toe_fk.L")),
+    "leg_R": ("右足", "thigh_parent.R", "foot.R",
+              ("foot_ik.R", "thigh_ik.R", "thigh_ik_target.R", "foot_heel_ik.R", "foot_spin_ik.R", "toe_ik.R"),
+              ("thigh_fk.R", "shin_fk.R", "foot_fk.R", "toe_fk.R")),
+}
+RG_LIMB_ITEMS = [(k, v[0], "") for k, v in RG_LIMBS.items()]
+
+
+def _rg_use(context):
+    p = _rg_prefs(context)
+    return (getattr(p, "control_mode", "RIGIFY") if p else "RIGIFY") == "RIGIFY"
+
+
+def _rg_arm_of(obj):
+    """从选中的东西（MMD 骨架/网格/模型根）找 MMD 骨架"""
+    if obj is None:
+        return None
+    if obj.type == 'ARMATURE' and not obj.data.get("rig_id"):
+        return obj
+    root = _mmd_root_of(obj)
+    if root:
+        a = next((c for c in root.children_recursive if c.type == 'ARMATURE'), None)
+        if a:
+            return a
+    if obj.type == 'MESH':
+        return next((m.object for m in obj.modifiers if m.type == 'ARMATURE' and m.object), None)
+    return None
+
+
+def _rg_pair(obj):
+    """(MMD 骨架, rig)。选的是 rig 或 MMD 骨架都行"""
+    if obj is None:
+        return None, None
+    if obj.type == 'ARMATURE' and obj.data.get("rig_id"):
+        for o in bpy.data.objects:
+            info = _rg_follow_info(o) if o.type == 'ARMATURE' else None
+            if info and info.get("rig") == obj.name:
+                return o, obj
+        return None, obj
+    arm = _rg_arm_of(obj)
+    info = _rg_follow_info(arm)
+    rig = bpy.data.objects.get(info.get("rig", "")) if info else None
+    return arm, rig
+
+
+def _rg_bind(context, obj=None):
+    """把当前选中的角色填进 Rigify 设置（角色名/工作文件夹没填就自动定）"""
+    st = context.scene.mmikfk_rigify
+    arm, rig = _rg_pair(obj or context.active_object)
+    if arm is None:
+        return None, None
+    if st.mmd_arm != arm:
+        st.mmd_arm = arm
+        st.char_name = ""
+    if rig is not None and rig.name.endswith("_rig"):
+        st.char_name = rig.name[:-4]
+    if not st.char_name.strip():
+        root = _mmd_root_of(arm)
+        st.char_name = (root.name if root else arm.name).replace("_arm", "").strip() or "角色"
+    if not st.work_dir and bpy.data.filepath:
+        st.work_dir = os.path.join(os.path.dirname(bpy.data.filepath), bpy.path.clean_name(st.char_name) + "_Rigify工作") + os.sep
+    return arm, rig
+
+
+def _rg_rig_ui_ops(rig):
+    """从 Rigify 的 rig_ui 脚本里抄出吸附按钮的操作名和参数：{'FK->IK (hand.L)': (op, kwargs)}"""
+    txt = None
+    for o in bpy.data.objects:
+        if o.type == 'ARMATURE' and getattr(o.data, "rigify_target_rig", None) == rig and o.data.rigify_rig_ui:
+            txt = o.data.rigify_rig_ui
+            break
+    rid = rig.data.get("rig_id")
+    if txt is None and rid:
+        txt = next((t for t in bpy.data.texts if ('rig_id = "%s"' % rid) in t.as_string()), None)
+    if txt is None:
+        return {}
+    src = txt.as_string()
+    ops, cur = {}, None
+    for l in src.splitlines():
+        m = _rg_re.search(r"operator\('pose\.(rigify_(?:generic_snap|limb_ik2fk)_\w+)', text='([^']+)'", l)
+        if m:
+            cur = ops.setdefault(m.group(2), [m.group(1), {}])
+            continue
+        if "operator(" in l:
+            cur = None
+            continue
+        m = _rg_re.match(r"\s*props\.(\w+) = (.+)$", l)
+        if cur is not None and m:
+            try:
+                cur[1][m.group(1)] = _rg_ast.literal_eval(m.group(2))
+            except Exception:
+                pass
+    if ops and not hasattr(bpy.types, "POSE_OT_" + next(iter(ops.values()))[0]):
+        try:     # 打开工程时没自动运行 rig_ui（没开自动运行脚本），这里补注册一次
+            exec(compile(src, txt.name, "exec"), {"__name__": "__main__"})
+        except Exception:
+            pass
+    return ops
+
+
+class _rg_shown:
+    """mmd_tools 要选中骨架才干活; MMD 骨架生成后是隐藏的, 用的时候临时显示"""
+    def __init__(self, *objs):
+        self.objs = [o for o in objs if o]
+
+    def __enter__(self):
+        self.keep = []
+        for o in self.objs:
+            try:
+                self.keep.append((o, o.hide_get(), o.hide_viewport))
+                o.hide_viewport = False
+                o.hide_set(False)
+            except RuntimeError:
+                pass
+        return self
+
+    def __exit__(self, *a):
+        for o, h, hv in self.keep:
+            try:
+                o.hide_viewport = hv
+                o.hide_set(h)
+            except RuntimeError:
+                pass
+        return False
+
+
+def _rg_need_rig(op, context):
+    arm, rig = _rg_bind(context)
+    if rig is None:
+        op.report({'ERROR'}, "还没生成 Rigify 控制层，先按「生成骨骼系统」")
+        return None, None
+    return arm, rig
+
+
+class MMIKFK_OT_RgSetup(Operator):
+    """把选中的 MMD 模型接上 Rigify 控制层：摸底 → 搭图纸 → 放进工程 → 生成 → 接上 MMD 骨。
+原来那套控制器还在的话先自动移除。网格留在 MMD 骨架上，VMD/VPD/表情/物理照旧"""
+    bl_idname = "mmikfk.rg_setup"
+    bl_label = "生成骨骼系统"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        st = context.scene.mmikfk_rigify
+        arm, rig = _rg_bind(context)
+        if arm is None:
+            self.report({'ERROR'}, "先选中 MMD 模型（骨架、网格或模型根都行）")
+            return {'CANCELLED'}
+        if rig is not None:
+            self.report({'INFO'}, "已经接好 Rigify 了（%s）。要重新生成先按「移除骨骼系统」" % rig.name)
+            return {'CANCELLED'}
+        if not _rg_script_dir(context):
+            self.report({'ERROR'}, "先在「Rigify 设置」里填 MMD转Rigify 脚本文件夹")
+            return {'CANCELLED'}
+        if not st.work_dir:
+            self.report({'ERROR'}, "工程还没存盘：先保存一次（中间文件和备份放在工程旁边），或在「Rigify 设置」里填工作文件夹")
+            return {'CANCELLED'}
+        if context.mode not in ('OBJECT', 'POSE'):
+            bpy.ops.object.mode_set(mode='OBJECT')
+        lines = []
+        if _rg_has_old_controller(arm):
+            vl = context.view_layer
+            keep = vl.objects.active
+            vl.objects.active = arm
+            bpy.ops.mmikfk.cleanup()
+            bpy.ops.object.mode_set(mode='OBJECT')
+            vl.objects.active = keep
+            lines.append("已移除原来那套控制器")
+        have_rig = bpy.data.objects.get(st.char_name.strip() + "_rig")
+        steps = ["5B"] if have_rig else ["1", "2", "3", "4", "5B"]
+        for step in steps:
+            ok, out = _rg_run(context, step)
+            if not ok and step == "2" and st.chain_text is None:
+                dp = os.path.join(bpy.path.abspath(st.work_dir), "链条草稿.txt")
+                if os.path.exists(dp):
+                    t = bpy.data.texts.new(st.char_name.strip() + "_链条表")
+                    t.from_string(open(dp, encoding="utf-8").read())
+                    st.chain_text = t
+                    lines.append("头发/裙摆/饰品按自动猜的链条表搭（文本「%s」，名字和类型可以改了再重新生成）" % t.name)
+                    ok, out = _rg_run(context, step)
+            if not ok:
+                lines += out[-14:]
+                _rg_popup(context, "生成没完成（停在第 %s 步）" % step, lines, 'ERROR')
+                self.report({'WARNING'}, "生成停在第 %s 步：%s" % (step, out[-2] if len(out) > 1 else ""))
+                return {'CANCELLED'}
+            keyl = [l for l in out if any(k in l for k in ("MMD 骨跟随", "层级", "!!", "偏 ", "已另存"))]
+            lines += keyl
+        rig = bpy.data.objects.get(st.char_name.strip() + "_rig")
+        if rig is not None:
+            if context.mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
+            for o in context.view_layer.objects:
+                o.select_set(False)
+            arm.hide_set(True)          # 网格照样由它变形, 只是不在视图里挡着; 导入导出时插件会临时显示
+            context.view_layer.objects.active = rig
+            rig.select_set(True)
+        lines.append("完成：MMD 骨架已隐藏，选 %s 摆动作；VMD/VPD 用上面的按钮进出" % (st.char_name.strip() + "_rig"))
+        _rg_popup(context, "Rigify 控制层生成好了", lines, 'INFO')
+        self.report({'INFO'}, "Rigify 控制层生成好了")
+        return {'FINISHED'}
+
+
+class MMIKFK_OT_RgCleanup(Operator):
+    """拆掉 Rigify 控制层：MMD 骨去掉跟随约束、原生足IK 还原，删掉生成的 rig 和图纸（rig 上的动作加假用户留着）。
+原来那套控制器还在的话一起移除。可以 Ctrl+Z"""
+    bl_idname = "mmikfk.rg_cleanup"
+    bl_label = "移除骨骼系统"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        arm, rig = _rg_pair(context.active_object)
+        if arm is None and rig is None:
+            self.report({'ERROR'}, "先选中 MMD 模型或它的 rig")
+            return {'CANCELLED'}
+        if context.mode not in ('OBJECT', 'POSE'):
+            bpy.ops.object.mode_set(mode='OBJECT')
+        done = []
+        if arm is not None and _rg_has_old_controller(arm):
+            vl = context.view_layer
+            vl.objects.active = arm
+            bpy.ops.mmikfk.cleanup()
+            bpy.ops.object.mode_set(mode='OBJECT')
+            done.append("原来那套控制器")
+        info = _rg_follow_info(arm)
+        if info is not None:
+            for pb in arm.pose.bones:
+                for c in [c for c in pb.constraints if c.name == "Rigify跟随"]:
+                    pb.constraints.remove(c)
+            for k, v in info.get("原生IK", {}).items():
+                b, cn = k.split("|", 1)
+                pb = arm.pose.bones.get(b)
+                c = pb.constraints.get(cn) if pb else None
+                if c:
+                    c.influence = v
+            del arm["Rigify跟随"]
+            done.append("MMD 骨的跟随约束")
+        if rig is not None:
+            if context.mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
+            ad = rig.animation_data
+            if ad and ad.action:
+                ad.action.use_fake_user = True
+            metas = [o for o in bpy.data.objects if o.type == 'ARMATURE' and getattr(o.data, "rigify_target_rig", None) == rig]
+            wgts = [m.data.rigify_widgets_collection for m in metas if getattr(m.data, "rigify_widgets_collection", None)]
+            wgts += [c for c in bpy.data.collections if c.name == "WGTS_" + rig.name and c not in wgts]
+            name = rig.name
+            for m in metas:
+                bpy.data.objects.remove(m)
+            bpy.data.objects.remove(rig)
+            for c in wgts:
+                for o in list(c.objects):
+                    bpy.data.objects.remove(o)
+                bpy.data.collections.remove(c)
+            done.append("%s 和图纸" % name)
+        if arm is not None:
+            arm.hide_viewport = False
+            arm.hide_set(False)
+            context.view_layer.objects.active = arm
+        self.report({'INFO'}, "已移除：" + "、".join(done) if done else "没有可移除的")
+        return {'FINISHED'}
+
+
+class MMIKFK_OT_RgImportVPD(Operator):
+    """导入 VPD 姿势：mmd_tools 读进 MMD 骨，再对到 Rigify 控制器上（当前帧，不 K 帧，手脚切成 FK）"""
+    bl_idname = "mmikfk.rg_import_vpd"
+    bl_label = "导入 VPD 姿势"
+    bl_options = {'REGISTER', 'UNDO'}
+    filepath: StringProperty(subtype='FILE_PATH')
+    filter_glob: StringProperty(default="*.vpd", options={'HIDDEN'})
+    scale: FloatProperty(name="缩放", default=0.08, description="与模型导入时的缩放一致")
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        if not _mmd_tools_ready("import_vpd"):
+            self.report({'ERROR'}, "没找到 mmd_tools 插件（VPD 解析靠它）")
+            return {'CANCELLED'}
+        arm, rig = _rg_need_rig(self, context)
+        if rig is None:
+            return {'CANCELLED'}
+        sc = context.scene
+        f = sc.frame_current
+        basis = {pb.name: pb.matrix_basis.copy() for pb in arm.pose.bones}
+        ad = arm.animation_data_create()
+        arm_act = ad.action
+        rad = rig.animation_data_create()
+        rig_act = rad.action
+        tmp = None
+        d, n = os.path.split(self.filepath)
+        try:
+            ad.action = None
+            for pb in arm.pose.bones:
+                pb.matrix_basis = Matrix()
+            kw = _filtered_op_kwargs(bpy.ops.mmd_tools.import_vpd, dict(
+                files=[{"name": n}], directory=d, bone_mapper='PMX', scale=self.scale))
+            with _rg_shown(arm, _mmd_root_of(arm)):
+                _with_mmd_selection(context, arm, lambda: bpy.ops.mmd_tools.import_vpd(**kw))
+            tmp = bpy.data.actions.new("VPD_" + os.path.splitext(n)[0])
+            ad.action = tmp
+            for pb in arm.pose.bones:
+                if pb.matrix_basis != Matrix():
+                    pb.keyframe_insert("location", frame=f)
+                    pb.keyframe_insert("rotation_quaternion" if pb.rotation_mode == 'QUATERNION' else "rotation_euler", frame=f)
+            for pb in arm.pose.bones:
+                if hasattr(pb, "mmd_ik_toggle"):
+                    pb.keyframe_insert("mmd_ik_toggle", frame=f)
+            ok, lines = _rg_run(context, "VMD", extra=dict(VMD文件="", VMD帧范围=(f, f), _不备份=True))
+            if not ok:
+                return _rg_finish(self, context, "VMD", ok, lines)
+            new = rad.action
+            if new is not None and new != rig_act:
+                vals = {}
+                for fc in new.fcurves if hasattr(new, "fcurves") else []:
+                    vals[(fc.data_path, fc.array_index)] = fc.evaluate(f)
+                if not vals:
+                    for lay in getattr(new, "layers", []):
+                        for strip in lay.strips:
+                            for bag in strip.channelbags:
+                                for fc in bag.fcurves:
+                                    vals[(fc.data_path, fc.array_index)] = fc.evaluate(f)
+                rad.action = rig_act
+                bpy.data.actions.remove(new)
+                for (path, i), v in vals.items():
+                    try:
+                        rig.path_resolve(path)[i] = v
+                    except Exception:
+                        pass
+        finally:
+            sc.frame_set(f)
+            ad.action = arm_act
+            for pb in arm.pose.bones:
+                if pb.name in basis:
+                    pb.matrix_basis = basis[pb.name]
+            if tmp is not None:
+                tmp.use_fake_user = False
+                bpy.data.actions.remove(tmp)
+        self.report({'INFO'}, "VPD 姿势已对到 Rigify 控制器（没 K 帧，要留住就 K 一下）")
+        return {'FINISHED'}
+
+
+class MMIKFK_OT_RgExportVPD(Operator):
+    """把 Rigify 当前帧的姿势导出成 VPD（先写回 MMD 骨，再用 mmd_tools 导出，写完还原）"""
+    bl_idname = "mmikfk.rg_export_vpd"
+    bl_label = "导出 VPD 姿势"
+    bl_options = {'REGISTER'}
+    filepath: StringProperty(subtype='FILE_PATH')
+    filter_glob: StringProperty(default="*.vpd", options={'HIDDEN'})
+    scale: FloatProperty(name="缩放", default=12.5, description="0.08 导入的模型对应 12.5")
+
+    def invoke(self, context, event):
+        if not self.filepath:
+            self.filepath = "pose.vpd"
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        if not _mmd_tools_ready("export_vpd"):
+            self.report({'ERROR'}, "没找到 mmd_tools 插件（VPD 写出靠它）")
+            return {'CANCELLED'}
+        arm, rig = _rg_need_rig(self, context)
+        if rig is None:
+            return {'CANCELLED'}
+        f = context.scene.frame_current
+        ad = arm.animation_data_create()
+        old = ad.action
+        ok, lines = _rg_run(context, "导出", extra=dict(导出帧范围=(f, f)))
+        if not ok:
+            ad.action = old
+            return _rg_finish(self, context, "导出", ok, lines)
+        made = ad.action if ad.action != old else None
+        fp = bpy.path.ensure_ext(self.filepath, ".vpd")
+        try:
+            context.scene.frame_set(f)
+            kw = _filtered_op_kwargs(bpy.ops.mmd_tools.export_vpd, dict(filepath=fp, scale=self.scale, pose_type='CURRENT'))
+            with _rg_shown(arm, _mmd_root_of(arm)):
+                _with_mmd_selection(context, arm, lambda: bpy.ops.mmd_tools.export_vpd(**kw))
+        finally:
+            ad.action = old
+            if made is not None:
+                made.use_fake_user = False
+                bpy.data.actions.remove(made)
+            context.scene.frame_set(f)
+        self.report({'INFO'}, "VPD 已导出：" + fp)
+        return {'FINISHED'}
+
+
+class MMIKFK_OT_RgResetPose(Operator):
+    """姿势全部归零：Rigify 控制器和 MMD 骨回到默认姿势（IK/FK 开关不动）"""
+    bl_idname = "mmikfk.rg_reset_pose"
+    bl_label = "姿势全部归零"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        arm, rig = _rg_pair(context.active_object)
+        for ob in (rig, arm):
+            if ob is None:
+                continue
+            for pb in ob.pose.bones:
+                if ob == rig and pb.name.startswith(("MCH-", "ORG-", "DEF-", "MMD跟随-")):
+                    continue     # MCH 上有 IK 解算用的 5° 起始弯曲, 不能清
+                pb.location = (0.0, 0.0, 0.0)
+                pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+                pb.rotation_euler = (0.0, 0.0, 0.0)
+                pb.rotation_axis_angle = (0.0, 0.0, 1.0, 0.0)
+                pb.scale = (1.0, 1.0, 1.0)
+        context.view_layer.update()
+        self.report({'INFO'}, "全部归零，回到默认姿势")
+        return {'FINISHED'}
+
+
+class MMIKFK_OT_RgVis(Operator):
+    """显示/隐藏这组 Rigify 控制器"""
+    bl_idname = "mmikfk.rg_vis"
+    bl_label = "控制器显示"
+    bl_options = {'REGISTER', 'UNDO'}
+    group: StringProperty()
+
+    def execute(self, context):
+        _arm, rig = _rg_pair(context.active_object)
+        if rig is None:
+            return {'CANCELLED'}
+        cols = [rig.data.collections_all.get(n) for n in RG_VIS_GROUPS[self.group][1]]
+        cols = [c for c in cols if c]
+        on = not any(c.is_visible for c in cols)
+        for c in cols:
+            c.is_visible = on
+        return {'FINISHED'}
+
+
+def _rg_vis_state(rig, group):
+    cols = [rig.data.collections_all.get(n) for n in RG_VIS_GROUPS[group][1]]
+    cols = [c for c in cols if c]
+    return (any(c.is_visible for c in cols) if cols else None)
+
+
+class MMIKFK_OT_RgSwitch(Operator):
+    """先用 Rigify 的吸附对齐当前姿势，再切到另一边（IK↔FK），画面不跳"""
+    bl_idname = "mmikfk.rg_switch"
+    bl_label = "一键切换"
+    bl_options = {'REGISTER', 'UNDO'}
+    limb: EnumProperty(items=RG_LIMB_ITEMS + [('ALL', "全部", "")])
+
+    def execute(self, context):
+        _arm, rig = _rg_need_rig(self, context)
+        if rig is None:
+            return {'CANCELLED'}
+        ops = _rg_rig_ui_ops(rig)
+        vl = context.view_layer
+        if context.active_object != rig:
+            if context.mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
+            vl.objects.active = rig
+            rig.select_set(True)
+        if context.mode != 'POSE':
+            bpy.ops.object.mode_set(mode='POSE')
+        miss = []
+        for key in (RG_LIMBS if self.limb == 'ALL' else [self.limb]):
+            _label, par, lab, _ik, _fk = RG_LIMBS[key]
+            pb = rig.pose.bones.get(par)
+            if pb is None or "IK_FK" not in pb.keys():
+                continue
+            to_fk = pb["IK_FK"] < 0.5          # Rigify：0 = IK，1 = FK
+            name = ("FK->IK (%s)" if to_fk else "IK->FK (%s)") % lab
+            if name in ops:
+                op, kw = ops[name]
+                try:
+                    with context.temp_override(active_object=rig, object=rig, selected_pose_bones=[]):
+                        getattr(bpy.ops.pose, op)(**kw)
+                except Exception as e:
+                    miss.append("%s（%s）" % (name, e))
+            else:
+                miss.append(name)
+            pb["IK_FK"] = 1.0 if to_fk else 0.0
+        rig.update_tag()
+        vl.update()
+        if miss:
+            self.report({'WARNING'}, "这些没能先对齐，直接切了：" + "、".join(miss))
+        return {'FINISHED'}
+
+
+class MMIKFK_OT_RgKey(Operator):
+    """给这条肢体 K 帧：IK/FK 开关 + 当前模式下的控制器"""
+    bl_idname = "mmikfk.rg_key"
+    bl_label = "K 帧当前模式"
+    bl_options = {'REGISTER', 'UNDO'}
+    limb: EnumProperty(items=RG_LIMB_ITEMS)
+
+    def execute(self, context):
+        _arm, rig = _rg_need_rig(self, context)
+        if rig is None:
+            return {'CANCELLED'}
+        f = context.scene.frame_current
+        _label, par, _lab, ik, fk = RG_LIMBS[self.limb]
+        pb = rig.pose.bones.get(par)
+        if pb is None:
+            return {'CANCELLED'}
+        pb.keyframe_insert('["IK_FK"]', frame=f)
+        for n in (fk if pb["IK_FK"] >= 0.5 else ik):
+            c = rig.pose.bones.get(n)
+            if c is None:
+                continue
+            if not all(c.lock_location):
+                c.keyframe_insert("location", frame=f)
+            c.keyframe_insert("rotation_quaternion" if c.rotation_mode == 'QUATERNION' else "rotation_euler", frame=f)
+        self.report({'INFO'}, "已 K 帧")
+        return {'FINISHED'}
+
+
+def _rg_draw_main(self, context):
+    """主面板（Rigify 控制层版），布局和原来一样"""
+    layout = self.layout
+    obj = context.active_object
+    props = obj.mmikfk_props
+    st = context.scene.mmikfk_rigify
+    arm, rig = _rg_pair(obj)
+
+    box = layout.box()
+    row = box.row(align=True)
+    row.operator("mmikfk.rg_setup", icon='ADD')
+    row.operator("mmikfk.rg_cleanup", icon='TRASH')
+    if _section_enabled(context, "show_pose_tools"):
+        col = box.column(align=True)
+        col.enabled = rig is not None
+        row = col.row(align=True)
+        row.operator("mmikfk.rg_import_vpd", icon='POSE_HLT')
+        row.operator("mmikfk.rg_export_vpd", text="导出 VPD")
+        row = col.row(align=True)
+        row.operator("mmikfk.rigify_import_vmd", text="导入 VMD 动作", icon='ANIM')
+        row.operator("mmikfk.rigify_export_vmd", text="导出 VMD")
+        col.operator("mmikfk.rg_reset_pose", icon='LOOP_BACK')
+    if rig is None:
+        if arm is not None and _rg_has_old_controller(arm):
+            box.label(text="现在是原来那套控制器，按「生成骨骼系统」换成 Rigify", icon='INFO')
+        elif arm is not None:
+            box.label(text="还没接 Rigify，按「生成骨骼系统」", icon='INFO')
+
+    if rig is not None:
+        vis_box = layout.box()
+        vis_box.label(text="控制器显示", icon='HIDE_OFF')
+        for pair in (("body", "fingers"), ("arm_fk", "arm_ik"), ("leg_fk", "leg_ik"), ("outfit",)):
+            r = vis_box.row(align=True)
+            r.scale_y = 1.1
+            for g in pair:
+                s = _rg_vis_state(rig, g)
+                if s is None:
+                    continue
+                r.operator("mmikfk.rg_vis", text=RG_VIS_GROUPS[g][0], icon='HIDE_OFF' if s else 'HIDE_ON',
+                           depress=s).group = g
+
+    # 原来「预弯曲」的位置：Rigify 设置（弯向由 Rigify 生成时定好，不用校准）
+    box = layout.box()
+    row = box.row(align=True)
+    row.prop(props, "ui_show_prebend", icon='TRIA_DOWN' if props.ui_show_prebend else 'TRIA_RIGHT',
+             text="Rigify 设置", emboss=False)
+    if props.ui_show_prebend:
+        col = box.column(align=True)
+        pr = _rg_prefs(context)
+        if pr:
+            col.prop(pr, "rigify_script_dir", text="脚本")
+        col.prop(st, "char_name")
+        col.prop(st, "work_dir", text="工作文件夹")
+        col.prop(st, "shoe_mesh", text="鞋子")
+        col.prop(st, "chain_text", text="链条表")
+        col.separator()
+        col.label(text="膝盖轴（生成时用）")
+        col.row(align=True).prop(st, "knee_axis", expand=True)
+        col.separator()
+        col.label(text="导出 VMD")
+        col.row(align=True).prop(st, "export_leg_ik", expand=True)
+        r = col.row(align=True)
+        r.prop(st, "export_use_range", text="帧范围")
+        sub = r.row(align=True)
+        sub.enabled = st.export_use_range
+        sub.prop(st, "export_start", text="")
+        sub.prop(st, "export_end", text="")
+        col.label(text="导入 VMD")
+        r = col.row(align=True)
+        r.prop(st, "vmd_use_range", text="帧范围")
+        sub = r.row(align=True)
+        sub.enabled = st.vmd_use_range
+        sub.prop(st, "vmd_start", text="")
+        sub.prop(st, "vmd_end", text="")
+        if rig is not None:
+            col.separator()
+            col.label(text="物理：mmd_tools「物理 → 构建/清除」，构建后头发裙摆听刚体的", icon='PHYSICS')
+
+    if _section_enabled(context, "show_limbs") and rig is not None:
+        box = layout.box()
+        row = box.row(align=True)
+        row.prop(props, "ui_show_limbs", icon='TRIA_DOWN' if props.ui_show_limbs else 'TRIA_RIGHT',
+                 text="四肢 IK/FK 切换", emboss=False)
+        if props.ui_show_limbs:
+            row = box.row()
+            row.scale_y = 1.15
+            row.operator("mmikfk.rg_switch", text="一键全部切换", icon='ARROW_LEFTRIGHT').limb = 'ALL'
+            col = box.column(align=True)
+            for key, (label, par, _lab, _ik, _fk) in RG_LIMBS.items():
+                pb = rig.pose.bones.get(par)
+                if pb is None or "IK_FK" not in pb.keys():
+                    continue
+                row = col.row(align=True)
+                row.prop(pb, '["IK_FK"]', slider=True, text="%s %s" % (label, "FK" if pb["IK_FK"] >= 0.5 else "IK"))
+                row.operator("mmikfk.rg_switch", text="", icon='ARROW_LEFTRIGHT').limb = key
+                row.operator("mmikfk.rg_key", text="", icon='KEYTYPE_KEYFRAME_VEC').limb = key
+
+
+rg_main_classes = (
+    MMIKFK_OT_RgSetup,
+    MMIKFK_OT_RgCleanup,
+    MMIKFK_OT_RgImportVPD,
+    MMIKFK_OT_RgExportVPD,
+    MMIKFK_OT_RgResetPose,
+    MMIKFK_OT_RgVis,
+    MMIKFK_OT_RgSwitch,
+    MMIKFK_OT_RgKey,
+)
+
+
+classes = ikfk_classes + facepanel_classes + rigify_classes + rg_main_classes
 
 
 def register():
@@ -4144,6 +5266,7 @@ def register():
             pass
         bpy.utils.register_class(cls)
     bpy.types.Object.mmikfk_props = PointerProperty(type=MMIKFK_Properties)
+    bpy.types.Scene.mmikfk_rigify = PointerProperty(type=MMIKFK_RigifySettings)
 
 
 def unregister():
@@ -4151,6 +5274,10 @@ def unregister():
     unregister_cross_lock_fp()
     try:
         del bpy.types.Object.mmikfk_props
+    except:
+        pass
+    try:
+        del bpy.types.Scene.mmikfk_rigify
     except:
         pass
     for cls in reversed(classes):
